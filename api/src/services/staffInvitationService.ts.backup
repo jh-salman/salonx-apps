@@ -1,0 +1,385 @@
+import { PrismaClient, Role, InvitationStatus } from '@prisma/client'
+import { randomBytes } from 'crypto'
+import bcrypt from 'bcrypt'
+import { NotificationService } from './notificationService'
+import { CustomError } from '../middleware/errorHandler'
+
+const prisma = new PrismaClient()
+
+export interface CreateInvitationData {
+  email: string
+  firstName: string
+  lastName: string
+  role: Role
+  message?: string
+  tenantId: string
+  invitedByUserId: string
+}
+
+export interface AcceptInvitationData {
+  token: string
+  password: string
+  phone?: string
+}
+
+export class StaffInvitationService {
+  /**
+   * Create a new staff invitation
+   */
+  static async createInvitation(data: CreateInvitationData) {
+    const { email, firstName, lastName, role, message, tenantId, invitedByUserId } = data
+
+    // Check if user already exists
+    const existingUser = await prisma.user.findUnique({
+      where: { email }
+    })
+
+    if (existingUser) {
+      // Check if user is already a staff member in this tenant
+      const existingStaff = await prisma.staff.findFirst({
+        where: {
+          tenantId,
+          userId: existingUser.id
+        }
+      })
+
+      if (existingStaff) {
+        throw new CustomError('User is already a staff member in this salon', 409)
+      }
+    }
+
+    // Check if there's already a pending invitation for this email in this tenant
+    const existingInvitation = await prisma.staffInvitation.findFirst({
+      where: {
+        tenantId,
+        email,
+        status: 'pending'
+      }
+    })
+
+    if (existingInvitation) {
+      throw new CustomError('A pending invitation already exists for this email', 409)
+    }
+
+    // Generate secure token
+    const token = randomBytes(32).toString('hex')
+    
+    // Set expiration date (7 days from now)
+    const expiresAt = new Date()
+    expiresAt.setDate(expiresAt.getDate() + 7)
+
+    // Create invitation
+    const invitation = await prisma.staffInvitation.create({
+      data: {
+        email,
+        firstName,
+        lastName,
+        role,
+        invitationToken: token,
+        message,
+        tenantId,
+        invitedByUserId,
+        expiresAt
+      },
+      include: {
+        tenant: true,
+        invitedBy: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true
+          }
+        }
+      }
+    })
+
+    // Send invitation email
+    await this.sendInvitationEmail(invitation)
+
+    return invitation
+  }
+
+  /**
+   * Get all invitations for a tenant
+   */
+  static async getInvitations(tenantId: string, status?: InvitationStatus) {
+    const where: any = { tenantId }
+    
+    if (status) {
+      where.status = status
+    }
+
+    return await prisma.staffInvitation.findMany({
+      where,
+      include: {
+        invitedBy: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true
+          }
+        }
+      },
+      orderBy: {
+        createdAt: 'desc'
+      }
+    })
+  }
+
+  /**
+   * Get invitation by token
+   */
+  static async getInvitationByToken(token: string) {
+    const invitation = await prisma.staffInvitation.findUnique({
+      where: { invitationToken: token },
+      include: {
+        tenant: true,
+        invitedBy: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true
+          }
+        }
+      }
+    })
+
+    if (!invitation) {
+      throw new CustomError('Invalid invitation token', 404)
+    }
+
+    // Check if invitation is expired
+    if (invitation.expiresAt < new Date()) {
+      // Mark as expired
+      await prisma.staffInvitation.update({
+        where: { id: invitation.id },
+        data: { status: 'expired' }
+      })
+      throw new CustomError('Invitation has expired', 410)
+    }
+
+    // Check if invitation is already accepted or canceled
+    if (invitation.status !== 'pending') {
+      throw new CustomError(`Invitation has been ${invitation.status}`, 410)
+    }
+
+    return invitation
+  }
+
+  /**
+   * Accept invitation and create staff member
+   */
+  static async acceptInvitation(data: AcceptInvitationData) {
+    const { token, password, phone } = data
+
+    // Get invitation
+    const invitation = await this.getInvitationByToken(token)
+
+    // Check if user already exists
+    let user = await prisma.user.findUnique({
+      where: { email: invitation.email }
+    })
+
+    if (!user) {
+      // Create new user
+      const hashedPassword = await bcrypt.hash(password, 12)
+
+      user = await prisma.user.create({
+        data: {
+          email: invitation.email,
+          passwordHash: hashedPassword,
+          firstName: invitation.firstName,
+          lastName: invitation.lastName,
+          phone: phone || null,
+          emailVerified: true // Auto-verify email for invited users
+        }
+      })
+    } else {
+      // Update existing user with invitation details
+      const hashedPassword = await bcrypt.hash(password, 12)
+
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash: hashedPassword,
+          firstName: invitation.firstName,
+          lastName: invitation.lastName,
+          phone: phone || user.phone,
+          emailVerified: true
+        }
+      })
+    }
+
+    // Create staff member
+    const staff = await prisma.staff.create({
+      data: {
+        tenantId: invitation.tenantId,
+        userId: user.id,
+        name: `${invitation.firstName} ${invitation.lastName}`,
+        role: invitation.role,
+        status: 'active'
+      }
+    })
+
+    // Create or update user-tenant membership
+    await prisma.userTenant.upsert({
+      where: {
+        userId_tenantId: {
+          userId: user.id,
+          tenantId: invitation.tenantId
+        }
+      },
+      update: {
+        role: invitation.role,
+        isDefault: false
+      },
+      create: {
+        userId: user.id,
+        tenantId: invitation.tenantId,
+        role: invitation.role,
+        isDefault: false
+      }
+    })
+
+    // Update invitation status
+    await prisma.staffInvitation.update({
+      where: { id: invitation.id },
+      data: {
+        status: 'accepted',
+        acceptedAt: new Date()
+      }
+    })
+
+    // Send welcome email
+    await this.sendWelcomeEmail(user, invitation.tenant)
+
+    return {
+      user,
+      staff,
+      invitation
+    }
+  }
+
+  /**
+   * Cancel invitation
+   */
+  static async cancelInvitation(invitationId: string, tenantId: string) {
+    const invitation = await prisma.staffInvitation.findFirst({
+      where: {
+        id: invitationId,
+        tenantId,
+        status: 'pending'
+      }
+    })
+
+    if (!invitation) {
+      throw new CustomError('Invitation not found or already processed', 404)
+    }
+
+    return await prisma.staffInvitation.update({
+      where: { id: invitationId },
+      data: { status: 'canceled' }
+    })
+  }
+
+  /**
+   * Resend invitation email
+   */
+  static async resendInvitation(invitationId: string, tenantId: string) {
+    const invitation = await prisma.staffInvitation.findFirst({
+      where: {
+        id: invitationId,
+        tenantId,
+        status: 'pending'
+      },
+      include: {
+        tenant: true,
+        invitedBy: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true
+          }
+        }
+      }
+    })
+
+    if (!invitation) {
+      throw new CustomError('Invitation not found or already processed', 404)
+    }
+
+    // Check if invitation is expired
+    if (invitation.expiresAt < new Date()) {
+      throw new CustomError('Invitation has expired', 410)
+    }
+
+    // Send invitation email
+    await this.sendInvitationEmail(invitation)
+
+    return invitation
+  }
+
+  /**
+   * Clean up expired invitations (should be run as a cron job)
+   */
+  static async cleanupExpiredInvitations() {
+    const expiredInvitations = await prisma.staffInvitation.findMany({
+      where: {
+        status: 'pending',
+        expiresAt: {
+          lt: new Date()
+        }
+      }
+    })
+
+    if (expiredInvitations.length > 0) {
+      await prisma.staffInvitation.updateMany({
+        where: {
+          status: 'pending',
+          expiresAt: {
+            lt: new Date()
+          }
+        },
+        data: {
+          status: 'expired'
+        }
+      })
+
+      console.log(`✅ Marked ${expiredInvitations.length} invitations as expired`)
+    }
+
+    return expiredInvitations.length
+  }
+
+  /**
+   * Send invitation email
+   */
+  private static async sendInvitationEmail(invitation: any) {
+    const { tenant, invitedBy } = invitation
+    const acceptLink = `${process.env.FRONTEND_URL}/staff/invitation/accept?token=${invitation.token}`
+    
+    await NotificationService.sendStaffInvitation({
+      email: invitation.email,
+      firstName: invitation.firstName,
+      lastName: invitation.lastName,
+      role: invitation.role,
+      tenantName: tenant.name,
+      invitedBy: `${invitedBy.firstName} ${invitedBy.lastName}`,
+      message: invitation.message,
+      acceptLink,
+      expiresAt: invitation.expiresAt
+    })
+  }
+
+  /**
+   * Send welcome email to new staff member
+   */
+  private static async sendWelcomeEmail(user: any, tenant: any) {
+    await NotificationService.sendStaffWelcome({
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      tenantName: tenant.name
+    })
+  }
+}

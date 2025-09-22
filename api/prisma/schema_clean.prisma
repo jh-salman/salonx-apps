@@ -1,0 +1,400 @@
+// SalonX Prisma Schema
+// Multi-tenant SaaS Salon Management Platform with Real-time Features
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "linux-musl-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  Owner
+  Admin
+  Staff
+  Manager
+}
+
+enum Plan {
+  basic
+  standard
+  premium
+}
+
+enum SubscriptionStatus {
+  active
+  past_due
+  canceled
+  trialing
+}
+
+enum AppointmentStatus {
+  scheduled
+  confirmed
+  in_progress
+  completed
+  canceled
+  no_show
+  parked
+}
+
+enum TimerStatus {
+  not_started
+  running
+  paused
+  completed
+  stopped
+}
+
+enum HoldStatus {
+  active
+  confirmed
+  expired
+  canceled
+}
+
+enum WaitlistStatus {
+  waiting
+  offered
+  accepted
+  expired
+  canceled
+}
+
+enum OrderStatus {
+  pending
+  paid
+  refunded
+  canceled
+}
+
+enum PaymentStatus {
+  pending
+  succeeded
+  failed
+  refunded
+  partially_refunded
+}
+
+enum PaymentProvider {
+  stripe
+  swipe
+  cash
+}
+
+enum DevicePlatform {
+  ios
+  android
+  web
+  macos
+  windows
+  linux
+}
+
+enum OtpType {
+  login
+  booking
+  password_reset
+  email_verification
+  phone_verification
+}
+
+enum ReminderChannel {
+  sms
+  email
+  both
+}
+
+enum InvitationStatus {
+  pending
+  accepted
+  expired
+  canceled
+}
+
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String
+  firstName     String
+  lastName      String
+  phone         String?
+  emailVerified Boolean  @default(false)
+  phoneVerified Boolean  @default(false)
+  mfaEnabled    Boolean  @default(false)
+  lastLoginAt   DateTime?
+  loginAttempts Int      @default(0)
+  lockedUntil   DateTime?
+  
+  // NEW: User-level subscription
+  subscriptionId String?
+  
+  // Relations
+  subscription   Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  memberships    UserTenant[]  // Multi-tenant support
+  staffs         Staff[]       // Staff roles
+  devices        Device[]      // Device tracking
+  sessions       UserSession[] // Auth sessions
+  otpRecords     OtpRecord[]   // OTP verification
+  auditLogs      AuditLog[]    // Security audit
+  sentInvitations StaffInvitation[] // Staff invitations
+  
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("users")
+}
+
+// Updated Subscription model - now user-level instead of tenant-level
+model Subscription {
+  id                    String             @id @default(cuid())
+  userId                String             @unique // One subscription per user
+  stripeCustomerId      String?
+  stripeSubscriptionId  String?
+  plan                  Plan               // basic, standard, premium
+  status                SubscriptionStatus @default(active)
+  trialEnd              DateTime?
+  currentPeriodEnd      DateTime?
+  canceledAt            DateTime?
+  cancelReason          String?
+  
+  // Relations
+  user                  User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@map("subscriptions")
+}
+
+// Tenant model remains the same but now represents brands
+model Tenant {
+  id            String   @id @default(cuid())
+  name          String
+  domain        String   @unique
+  timezone      String   @default("UTC")
+  businessHours Json?
+  policies      Json?
+  
+  // Relations
+  memberships   UserTenant[]     // Users in this brand
+  staffs        Staff[]          // Staff members
+  services      Service[]        // Service catalog
+  clients       Client[]         // Client database
+  appointments  Appointment[]    // Booking system
+  orders        Order[]          // Orders and payments
+  uploads       Upload[]         // File uploads
+  forms         Form[]           // Custom forms
+  marketingCampaigns MarketingCampaign[] // Marketing campaigns
+  notifications Notification[]   // Notifications
+  integrations  Integration[]    // Third-party integrations
+  webhooks      Webhook[]        // Webhook endpoints
+  auditLogs     AuditLog[]       // Audit trail
+  reminderSettings TenantReminderSettings? // Reminder settings
+  otpRecords    OtpRecord[]      // OTP records
+  orderItems    OrderItem[]      // Order line items
+  commissions   Commission[]     // Staff commissions
+  loyaltyLedger LoyaltyLedger[]  // Loyalty points
+  staffPerformanceReports StaffPerformanceReport[] // Performance reports
+  staffInvitations StaffInvitation[] // Staff invitations
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("tenants")
+}
+
+// UserTenant junction model remains the same
+model UserTenant {
+  id        String @id @default(cuid())
+  userId    String
+  tenantId  String
+  role      Role   @default(staff)  // Owner, Admin, Manager, Staff
+  isDefault Boolean @default(false) // Default brand for user
+  
+  // Relations
+  user      User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, tenantId]) // One user can have one role per brand
+  @@map("user_tenants")
+}
+
+model Device {
+  id        String         @id @default(cuid())
+  userId    String
+  name      String
+  platform  DevicePlatform
+  userAgent String?
+  pushToken String?
+  lastUsed  DateTime?
+  isActive  Boolean        @default(true)
+  
+  // Relations
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions  UserSession[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, name])
+  @@map("devices")
+}
+
+model UserSession {
+  id        String   @id @default(cuid())
+  userId    String
+  deviceId  String?
+  token     String   @unique
+  expiresAt DateTime
+  isActive  Boolean  @default(true)
+  
+  // Relations
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device    Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("user_sessions")
+}
+
+model OtpRecord {
+  id        String   @id @default(cuid())
+  userId    String?
+  email     String?
+  phone     String?
+  otp       String
+  type      OtpType
+  tenantId  String?
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  usedAt    DateTime?
+  
+  // Relations
+  user      User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant    Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  createdAt DateTime @default(now())
+
+  @@map("otp_records")
+}
+
+
+model ServiceCategory {
+  id        String @id @default(cuid())
+  tenantId  String
+  name      String
+  color     String?
+  icon      String?
+  sort      Int    @default(0)
+  
+  // Relations
+  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  services  Service[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, name])
+  @@map("service_categories")
+}
+
+model Service {
+  id              String  @id @default(cuid())
+  tenantId        String
+  categoryId      String
+  name            String
+  durationMin     Int
+  priceCents      Int
+  depositRequired Boolean @default(false)
+  depositCents    Int?
+  active          Boolean @default(true)
+  
+  // Relations
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  category        ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  staffs          ServiceStaff[]
+  appointments    Appointment[]
+  holds           Hold[]
+  waitlist        Waitlist[]
+  orderItems      OrderItem[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@map("services")
+}
+
+model ServiceStaff {
+  serviceId String
+  staffId   String
+  
+  // Relations
+  service   Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  staff     Staff   @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  
+  @@id([serviceId, staffId])
+  @@map("service_staff")
+}
+
+model Staff {
+  id                String   @id @default(cuid())
+  tenantId          String
+  userId            String?
+  name              String
+  role              Role     @default(Staff)
+  commissionEnabled Boolean  @default(false)
+  commissionRate    Decimal  @default(0)
+  status            String   @default("active")
+  workHours         Json?
+  breaks            Json?
+  
+  // Relations
+  tenant            Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user              User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  services          ServiceStaff[]
+  appointments      Appointment[]
+  holds             Hold[]
+  waitlist          Waitlist[]
+  orderItems        OrderItem[]
+  commissions       Commission[]
+  staffPerformanceReports StaffPerformanceReport[]
+  orders            Order[]
+  
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("staff")
+}
+
+
+model Client {
+  id            String @id @default(cuid())
+  tenantId      String
+  name          String
+  email         String?
+  phone         String?
+  loyaltyBalance Int   @default(0)
+  
+  // Relations
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  appointments  Appointment[]
+  orders        Order[]
+  loyaltyLedger LoyaltyLedger[]
+  uploads       Upload[]
+  formSubmissions FormSubmission[]
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("clients")
+}
+

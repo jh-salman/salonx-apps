@@ -1,0 +1,829 @@
+// SalonX Prisma Schema
+// Multi-tenant SaaS Salon Management Platform with Real-time Features
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "linux-musl-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("MONGODB_URL")
+}
+
+enum Role {
+  Owner
+  Admin
+  Staff
+  Manager
+}
+
+enum Plan {
+  basic
+  standard
+  premium
+}
+
+enum SubscriptionStatus {
+  active
+  past_due
+  canceled
+  trialing
+}
+
+enum AppointmentStatus {
+  scheduled
+  confirmed
+  in_progress
+  completed
+  canceled
+  no_show
+  parked
+}
+
+enum TimerStatus {
+  not_started
+  running
+  paused
+  completed
+  stopped
+}
+
+enum HoldStatus {
+  active
+  confirmed
+  expired
+  canceled
+}
+
+enum WaitlistStatus {
+  waiting
+  offered
+  accepted
+  expired
+  canceled
+}
+
+enum OrderStatus {
+  pending
+  paid
+  refunded
+  canceled
+}
+
+enum PaymentStatus {
+  pending
+  succeeded
+  failed
+  refunded
+  partially_refunded
+}
+
+enum PaymentProvider {
+  stripe
+  swipe
+  cash
+}
+
+enum DevicePlatform {
+  ios
+  android
+  web
+  macos
+  windows
+  linux
+}
+
+enum OtpType {
+  login
+  booking
+  password_reset
+  email_verification
+  phone_verification
+}
+
+enum ReminderChannel {
+  sms
+  email
+  both
+}
+
+enum InvitationStatus {
+  replaced
+  pending
+  accepted
+  expired
+  canceled
+}
+
+enum BrandTheme {
+  CLASSIC
+  MODERN
+  ELEGANT
+  MINIMAL
+  VIBRANT
+  PROFESSIONAL
+}
+
+// MLM System Enums
+enum ReferralStatus {
+  pending
+  active
+  inactive
+  suspended
+}
+
+enum TokenTransactionType {
+  earn
+  spend
+  bonus
+  refund
+  commission
+}
+
+enum TokenTransactionSource {
+  referral_direct
+  referral_level2
+  referral_level3
+  referral_level4
+  referral_level5
+  milestone_achievement
+  bonus_campaign
+  redemption_reversal
+  admin_adjustment
+}
+
+enum RewardType {
+  subscription_waiver
+  service_discount
+  feature_unlock
+  partner_product
+  cash_equivalent
+}
+
+enum CommissionStatus {
+  pending
+  approved
+  paid
+  canceled
+}
+
+enum UserType {
+  individual
+  brand_owner
+  staff_member
+  hybrid
+}
+
+
+model User {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  email         String   @unique
+  passwordHash  String
+  firstName     String
+  lastName      String
+  phone         String?
+  emailVerified Boolean  @default(false)
+  phoneVerified Boolean  @default(false)
+  mfaEnabled    Boolean  @default(false)
+  lastLoginAt   DateTime?
+  loginAttempts Int      @default(0)
+  lockedUntil   DateTime?
+  
+  // NEW: Face Recognition Support
+  faceDataHash     String?   // Encrypted face recognition data
+  faceEnabled      Boolean   @default(false)
+  firstLoginOtpSent Boolean  @default(false)
+  
+  // NEW: MLM System Fields
+  userType       UserType @default(individual)
+  isMLMActive    Boolean  @default(true)
+  mlmJoinedAt    DateTime?
+  
+  // Relations (NO user subscription - brands pay instead)
+  ownedBrands    Tenant[] @relation("BrandOwner") // Brands owned by this user
+  memberships    UserTenant[]  // Multi-tenant support
+  staffs         Staff[]       // Staff roles
+  devices        Device[]      // Device tracking
+  sessions       UserSession[] // Auth sessions
+  otpRecords     OtpRecord[]   // OTP verification
+  sentInvitations StaffInvitation[] // Staff invitations sent by this user
+  
+  // NEW: MLM Relations
+  referralCode   ReferralCode? // User's referral code
+  tokenWallet    TokenWallet?  // User's token wallet
+  referralsGiven Referral[] @relation("ReferrerUser")    // Users referred by this user
+  referralsReceived Referral[] @relation("ReferredUser") // How this user was referred
+  commissions    Commission[]  // Commission earnings
+  userCommissionSettings UserCommissionSettings? // Custom commission rates
+  demoSessions   DemoSession[] // Demo sessions created by this user
+  // auditLogs      AuditLog[]    // Security audit
+  
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("users")
+}
+
+// Brand Subscription model - per brand subscription system
+model BrandSubscription {
+  id                    String             @id @default(auto()) @map("_id") @db.ObjectId
+  brandId               String             @unique @db.ObjectId // One subscription per brand
+  ownerId               String             @db.ObjectId // Who pays for this brand
+  
+  // Subscription Details
+  plan                  Plan               // basic, standard, premium
+  status                SubscriptionStatus @default(active)
+  monthlyAmount         Float              // Amount per month (e.g., 49.00, 99.00)
+  currency              String             @default("USD")
+  
+  // Stripe Integration
+  stripeCustomerId      String?
+  stripeSubscriptionId  String?
+  
+  // Billing Cycle
+  currentPeriodStart    DateTime           @default(now())
+  currentPeriodEnd      DateTime?
+  trialEnd              DateTime?
+  
+  // Cancellation
+  canceledAt            DateTime?
+  cancelReason          String?
+  
+  // MLM Integration
+  referralBonusApplied  Boolean            @default(false) // If referral bonus was applied
+  tokenDiscountApplied  Float              @default(0)     // Token discount amount
+  
+  // Relations
+  brand                 Tenant @relation(fields: [brandId], references: [id])
+  
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@map("brand_subscriptions")
+}
+
+// Brand model with per-brand subscription system
+model Tenant {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  name          String
+  domain        String   @unique
+  subdomain     String?  @unique // NEW: Subdomain for brand websites
+  description   String?  // NEW: Brand description
+  logo          String?  // NEW: Logo URL
+  favicon       String?  // NEW: Favicon URL
+  
+  // NEW: Brand Owner (who pays for subscription)
+  ownerId       String   @db.ObjectId
+  
+  // NEW: Brand Customization
+  theme         BrandTheme @default(CLASSIC)
+  fontFamily    String     @default("Inter")
+  
+  timezone      String   @default("UTC")
+  businessHours Json?
+  policies      Json?
+  
+  // NEW: Contact Information
+  email         String?
+  phone         String?
+  address       String?
+  city          String?
+  state         String?
+  country       String?
+  zipCode       String?
+  
+  // NEW: Social Media
+  website       String?
+  facebook      String?
+  instagram     String?
+  twitter       String?
+  
+  // NEW: Brand Status
+  isActive      Boolean  @default(true)
+  isPublished   Boolean  @default(false)
+  
+  // Relations
+  owner         User @relation("BrandOwner", fields: [ownerId], references: [id])
+  subscription  BrandSubscription? // Per-brand subscription
+  memberships   UserTenant[]     // Users in this brand
+  staffs        Staff[]          // Staff members
+  services      Service[]        // Service catalog
+  serviceCategories ServiceCategory[] // Service categories
+  clients       Client[]         // Client database
+  colorSchema   BrandColorSchema? // NEW: Brand colors
+  staffInvitations StaffInvitation[] // Staff invitations
+  // appointments  Appointment[]    // Booking system
+  // orders        Order[]          // Orders and payments
+  // uploads       Upload[]         // File uploads
+  // forms         Form[]           // Custom forms
+  // marketingCampaigns MarketingCampaign[] // Marketing campaigns
+  // notifications Notification[]   // Notifications
+  // integrations  Integration[]    // Third-party integrations
+  // webhooks      Webhook[]        // Webhook endpoints
+  // auditLogs     AuditLog[]       // Audit trail
+  // reminderSettings TenantReminderSettings? // Reminder settings
+  otpRecords    OtpRecord[]      // OTP records
+  // orderItems    OrderItem[]      // Order line items
+  // commissions   Commission[]     // Staff commissions
+  // loyaltyLedger LoyaltyLedger[]  // Loyalty points
+  // staffPerformanceReports StaffPerformanceReport[] // Performance reports
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("tenants")
+}
+
+// UserTenant junction model remains the same
+model UserTenant {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  tenantId  String   @db.ObjectId
+  role      Role   @default(Staff)  // Owner, Admin, Manager, Staff
+  isDefault Boolean @default(false) // Default brand for user
+  
+  // NEW: Access Control for Per-Brand Subscription Model
+  accessType    String  @default("free")    // "owner", "free", "paid"
+  invitedBy     String? @db.ObjectId        // Who invited this user (for free access)
+  invitationId  String? @db.ObjectId        // Reference to staff invitation
+  
+  // NEW: Permissions and Settings
+  permissions   Json?   // Specific permissions for this brand
+  settings      Json?   // User-specific settings for this brand
+  
+  // Relations
+  user      User   @relation(fields: [userId], references: [id])
+  tenant    Tenant @relation(fields: [tenantId], references: [id])
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, tenantId]) // One user can have one role per brand
+  @@map("user_tenants")
+}
+
+model Device {
+  id        String         @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  name      String
+  platform  DevicePlatform
+  userAgent String?
+  pushToken String?
+  lastUsed  DateTime?
+  isActive  Boolean        @default(true)
+  
+  // Relations
+  user      User @relation(fields: [userId], references: [id])
+  sessions  UserSession[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, name])
+  @@map("devices")
+}
+
+model UserSession {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  deviceId  String?  @db.ObjectId
+  tokenHash String
+  prevTokenHash String?
+  expiresAt DateTime
+  isActive  Boolean  @default(true)
+  rotatedAt DateTime?
+  reusedAt  DateTime?
+  
+  // Relations
+  user      User    @relation(fields: [userId], references: [id])
+  device    Device? @relation(fields: [deviceId], references: [id])
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("user_sessions")
+}
+
+model OtpRecord {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String?  @db.ObjectId
+  email     String?
+  phone     String?
+  otpHash   String
+  type      OtpType
+  tenantId  String?  @db.ObjectId
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  usedAt    DateTime?
+  
+  // Relations
+  user      User?   @relation(fields: [userId], references: [id])
+  tenant    Tenant? @relation(fields: [tenantId], references: [id])
+  
+  createdAt DateTime @default(now())
+
+  @@map("otp_records")
+}
+
+
+model ServiceCategory {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId  String   @db.ObjectId
+  name      String
+  color     String?
+  icon      String?
+  sort      Int    @default(0)
+  
+  // Relations
+  tenant    Tenant    @relation(fields: [tenantId], references: [id])
+  services  Service[]
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, name])
+  @@map("service_categories")
+}
+
+model Service {
+  id              String  @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId        String
+  categoryId      String   @db.ObjectId
+  name            String
+  durationMin     Int
+  priceCents      Int
+  depositRequired Boolean @default(false)
+  depositCents    Int?
+  active          Boolean @default(true)
+  
+  // Relations
+  tenant          Tenant         @relation(fields: [tenantId], references: [id])
+  category        ServiceCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  staffs          ServiceStaff[]
+  // appointments    Appointment[]
+  // holds           Hold[]
+  // waitlist        Waitlist[]
+  // orderItems      OrderItem[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@map("services")
+}
+
+model ServiceStaff {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  serviceId String @db.ObjectId
+  staffId   String @db.ObjectId
+  
+  // Relations
+  service   Service @relation(fields: [serviceId], references: [id])
+  staff     Staff   @relation(fields: [staffId], references: [id])
+  
+  @@unique([serviceId, staffId])
+  @@map("service_staff")
+}
+
+model Staff {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId          String
+  userId            String?
+  name              String
+  role              Role     @default(Staff)
+  commissionEnabled Boolean  @default(false)
+  commissionRate    Float    @default(0)
+  status            String   @default("active")
+  workHours         Json?
+  breaks            Json?
+  
+  // Relations
+  tenant            Tenant         @relation(fields: [tenantId], references: [id])
+  user              User?          @relation(fields: [userId], references: [id])
+  services          ServiceStaff[]
+  // appointments      Appointment[]
+  // holds             Hold[]
+  // waitlist          Waitlist[]
+  // orderItems        OrderItem[]
+  // commissions       Commission[]
+  // staffPerformanceReports StaffPerformanceReport[]
+  // orders            Order[]
+  
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("staff")
+}
+
+
+model Client {
+  id            String @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId      String
+  name          String
+  email         String?
+  phone         String?
+  loyaltyBalance Int   @default(0)
+  
+  // Relations
+  tenant        Tenant         @relation(fields: [tenantId], references: [id])
+  // appointments  Appointment[]
+  // orders        Order[]
+  // loyaltyLedger LoyaltyLedger[]
+  // uploads       Upload[]
+  // formSubmissions FormSubmission[]
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("clients")
+}
+
+// Brand Color Schema Model
+model BrandColorSchema {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId  String   @db.ObjectId @unique
+  
+  // Primary Colors
+  primary   String @default("#3B82F6")   // Primary brand color
+  secondary String @default("#6B7280")   // Secondary color
+  accent    String @default("#F59E0B")    // Accent color
+  
+  // Background Colors
+  background String @default("#FFFFFF")   // Main background
+  surface    String @default("#F9FAFB")  // Card/surface background
+  
+  // Text Colors
+  textPrimary   String @default("#111827") // Primary text
+  textSecondary String @default("#6B7280") // Secondary text
+  textMuted     String @default("#9CA3AF") // Muted text
+  
+  // Status Colors
+  success String @default("#10B981")    // Success color
+  warning String @default("#F59E0B")    // Warning color
+  error   String @default("#EF4444")   // Error color
+  info    String @default("#3B82F6")    // Info color
+  
+  // Relations
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  
+  @@map("brand_color_schemas")
+}
+
+model StaffInvitation {
+  id              String           @id @default(auto()) @map("_id") @db.ObjectId
+  tenantId        String
+  email           String
+  firstName       String
+  lastName        String
+  role            Role             @default(Staff)
+  invitationToken String           @unique
+  status          InvitationStatus @default(pending)
+  expiresAt       DateTime
+  invitedByUserId String   @db.ObjectId
+  message         String?
+  acceptedAt      DateTime?
+  
+  // Relations
+  tenant          Tenant @relation(fields: [tenantId], references: [id])
+  invitedBy       User   @relation(fields: [invitedByUserId], references: [id], onDelete: Cascade)
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@map("staffInvitations")
+}
+
+// ============================================
+// MLM SYSTEM MODELS
+// ============================================
+
+// Referral Code Model - Each user gets a unique referral code
+model ReferralCode {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId      String   @unique
+  code        String   @unique // Format: SLX + 6 chars (e.g., SLX4A7B9C)
+  isActive    Boolean  @default(true)
+  clickCount  Int      @default(0)
+  
+  // Relations
+  user        User @relation(fields: [userId], references: [id])
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@map("referral_codes")
+}
+
+// Referral Tracking Model - Tracks who referred whom
+model Referral {
+  id            String         @id @default(auto()) @map("_id") @db.ObjectId
+  referrerId    String         @db.ObjectId // User who made the referral
+  referredId    String         @db.ObjectId // User who was referred
+  referralCode  String         // Referral code used
+  level         Int            // 1 = direct, 2 = second level, etc.
+  status        ReferralStatus @default(pending)
+  conversionAt  DateTime?      // When the referral converted (subscribed)
+  
+  // Relations
+  referrer      User @relation("ReferrerUser", fields: [referrerId], references: [id], onDelete: Cascade)
+  referred      User @relation("ReferredUser", fields: [referredId], references: [id], onDelete: Cascade)
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  @@unique([referrerId, referredId]) // Prevent duplicate referrals
+  @@map("referrals")
+}
+
+// Commission Templates - Flexible commission rate structures
+model CommissionTemplate {
+  id              String  @id @default(auto()) @map("_id") @db.ObjectId
+  name            String  // "Basic", "Premium", "Custom"
+  description     String?
+  level1Percent   Float @default(10.00) // Direct referral commission %
+  level2Percent   Float @default(5.00)  // Second level commission %
+  level3Percent   Float @default(2.00)  // Third level commission %
+  level4Percent   Float @default(1.00)  // Fourth level commission %
+  level5Percent   Float @default(0.50)  // Fifth level commission %
+  maxLevels       Int     @default(3)     // Maximum levels for this template
+  isActive        Boolean @default(true)
+  isDefault       Boolean @default(false)
+  
+  // Relations
+  userSettings    UserCommissionSettings[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@map("commission_templates")
+}
+
+// User-specific Commission Settings
+model UserCommissionSettings {
+  id           String  @id @default(auto()) @map("_id") @db.ObjectId
+  userId       String  @unique
+  templateId   String   @db.ObjectId
+  
+  // Override rates (optional)
+  customLevel1 Float?
+  customLevel2 Float?
+  customLevel3 Float?
+  customLevel4 Float?
+  customLevel5 Float?
+  customMaxLevels Int?
+  
+  effectiveFrom DateTime @default(now())
+  effectiveTo   DateTime?
+  
+  // Relations
+  user         User               @relation(fields: [userId], references: [id])
+  template     CommissionTemplate @relation(fields: [templateId], references: [id])
+  
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  
+  @@map("user_commission_settings")
+}
+
+// Commission Earnings Tracking (Brand-Based)
+model Commission {
+  id                    String           @id @default(auto()) @map("_id") @db.ObjectId
+  userId                String   @db.ObjectId        // User earning the commission
+  referralId            String   @db.ObjectId        // Which referral generated this commission
+  brandSubscriptionId   String?  @db.ObjectId        // Related brand subscription
+  brandId               String?  @db.ObjectId        // Which brand generated this commission
+  
+  // Commission Details
+  level                 Int              // Commission level (1, 2, 3, etc.)
+  rate                  Float            // Commission rate used
+  baseAmount            Float            // Base amount (brand subscription fee)
+  commissionAmount      Float            // Calculated commission amount
+  status                CommissionStatus @default(pending)
+  paidAt                DateTime?
+  paymentReference      String?          // Payment transaction reference
+  
+  // Period tracking
+  periodStart           DateTime
+  periodEnd             DateTime
+  
+  // NEW: Brand Information (denormalized for performance)
+  brandInfo             Json?            // Brand name, owner info for quick access
+  
+  // Relations
+  user                  User @relation(fields: [userId], references: [id])
+  
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  
+  @@map("commissions")
+}
+
+// Token Wallet - Each user's token balance
+model TokenWallet {
+  id              String @id @default(auto()) @map("_id") @db.ObjectId
+  userId          String @unique
+  balance         Int    @default(0)      // Current token balance
+  lifetimeEarned  Int    @default(0)      // Total tokens ever earned
+  lifetimeSpent   Int    @default(0)      // Total tokens ever spent
+  
+  // Relations
+  user            User               @relation(fields: [userId], references: [id])
+  transactions    TokenTransaction[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@map("token_wallets")
+}
+
+// Token Transaction History
+model TokenTransaction {
+  id           String                 @id @default(auto()) @map("_id") @db.ObjectId
+  userId       String
+  walletId     String   @db.ObjectId
+  type         TokenTransactionType   // earn, spend, bonus, etc.
+  amount       Int                    // Token amount (positive for earn, negative for spend)
+  source       TokenTransactionSource // What triggered this transaction
+  description  String?
+  referenceId  String?                // Reference to related record (referral, order, etc.)
+  
+  // Metadata
+  metadata     Json?                  // Additional transaction details
+  
+  // Relations
+  wallet       TokenWallet @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  
+  createdAt    DateTime @default(now())
+  
+  @@map("token_transactions")
+}
+
+// Token Rewards Catalog
+model TokenReward {
+  id           String     @id @default(auto()) @map("_id") @db.ObjectId
+  name         String     // "1 Month Free Subscription"
+  description  String?    // Detailed description
+  tokenCost    Int        // How many tokens required
+  rewardType   RewardType // Type of reward
+  rewardValue  Float?   // Monetary value (if applicable)
+  
+  // Reward Configuration
+  rewardData   Json       // Specific reward configuration
+  
+  // Availability
+  isActive     Boolean @default(true)
+  maxRedemptions Int?    // Maximum number of redemptions (null = unlimited)
+  currentRedemptions Int @default(0)
+  
+  // Validity
+  validFrom    DateTime?
+  validUntil   DateTime?
+  
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  
+  @@map("token_rewards")
+}
+
+// Demo Session Tracking - For personalized demos
+model DemoSession {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  sessionToken    String   @unique
+  referralCode    String?  // If accessed via referral
+  
+  // Lead Information
+  leadName        String?
+  leadPhone       String?
+  leadEmail       String?
+  isVerified      Boolean  @default(false)
+  
+  // Personalization Data
+  selectedColors  Json?    // Color preferences
+  businessType    String?  // Salon, Spa, Barbershop, etc.
+  features        Json?    // Features they're interested in
+  
+  // Tracking Data
+  viewCount       Int      @default(1)
+  timeSpent       Int      @default(0) // Seconds spent in demo
+  interactions    Json?    // User interactions tracking
+  converted       Boolean  @default(false)
+  convertedAt     DateTime?
+  
+  // Relations
+  createdBy       String?  @db.ObjectId // User who created this demo (for referrals)
+  creator         User?    @relation(fields: [createdBy], references: [id])
+  
+  // Metadata
+  userAgent       String?
+  ipAddress       String?
+  source          String?  // 'referral', 'kiosk', 'direct', etc.
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@map("demo_sessions")
+}
+
