@@ -35,3 +35,4 @@
 3. Visit: http://localhost:3000
 
 ### 🎉 Ready for Production!
+# salonx-apps
